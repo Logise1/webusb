@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>TI-84 Plus CE WebUSB Sender</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #111; color: #eee; padding: 20px; max-width: 480px; margin: auto; }
+    button, input { width: 100%; padding: 14px; margin: 10px 0; font-size: 16px; border-radius: 8px; border: none; }
+    button { background: #2563eb; color: white; font-weight: bold; cursor: pointer; }
+    button:disabled { background: #333; color: #777; }
+    pre { background: #1c1c1c; padding: 12px; border-radius: 8px; white-space: pre-wrap; font-size: 13px; color: #4ade80; }
+  </style>
+</head>
+<body>
+  <h2>TI-84 Plus CE WebUSB</h2>
+  <button id="btnConnect">1. Conectar TI-84 Plus CE</button>
+  <input type="file" id="fileInput" accept=".8xp,.8xv" disabled>
+  <button id="btnSend" disabled>2. Enviar .8xp a la calculadora</button>
+  <pre id="log">Esperando conexión...</pre>
+
+  <script>
+    let device, epIn, epOut;
+    const log = (msg) => document.getElementById('log').textContent += '\n' + msg;
+
+    // Empaquetador de protocolo DirectLink (TI-84 Plus CE)
+    function makeRawPacket(type, data) {
+      const buf = new Uint8Array(5 + data.length);
+      const view = new DataView(buf.buffer);
+      view.setUint32(0, data.length, false); // Big-endian length
+      buf[4] = type;
+      buf.set(data, 5);
+      return buf;
+    }
+
+    function makeVirtualPacket(cmd, payload) {
+      const vPkt = new Uint8Array(6 + payload.length);
+      const view = new DataView(vPkt.buffer);
+      view.setUint32(0, payload.length + 2, false);
+      view.setUint16(4, cmd, false);
+      vPkt.set(payload, 6);
+      return makeRawPacket(0x04, vPkt); // 0x04 = Virtual Packet
+    }
+
+    async function readRaw() {
+      const res = await device.transferIn(epIn, 1024);
+      return new Uint8Array(res.data.buffer);
+    }
+
+    document.getElementById('btnConnect').onclick = async () => {
+      try {
+        device = await navigator.usb.requestDevice({ filters: [{ vendorId: 0x0451 }] });
+        await device.open();
+        if (device.configuration === null) await device.selectConfiguration(1);
+        await device.claimInterface(0);
+
+        for (const ep of device.configuration.interfaces[0].alternate.endpoints) {
+          if (ep.direction === 'in') epIn = ep.endpointNumber;
+          if (ep.direction === 'out') epOut = ep.endpointNumber;
+        }
+
+        log('Conectada: ' + (device.productName || 'TI-84 Plus CE'));
+        document.getElementById('fileInput').disabled = false;
+        document.getElementById('btnSend').disabled = false;
+      } catch (e) {
+        log('Error conexión: ' + e.message);
+      }
+    };
+
+    document.getElementById('btnSend').onclick = async () => {
+      const file = document.getElementById('fileInput').files[0];
+      if (!file) return log('Selecciona primero un archivo .8xp');
+
+      try {
+        const rawFile = new Uint8Array(await file.arrayBuffer());
+        // Extraer cabecera de variable dentro del .8xp (offset 55 en formato TI-8X)
+        const varHeader = rawFile.slice(55, 72);
+        const varType = varHeader[2]; // 0x05 = Programa, 0x06 = Programa protegido
+        const varNameBytes = varHeader.slice(3, 11);
+        const varDataLen = varHeader[11] | (varHeader[12] << 8);
+        const varData = rawFile.slice(72, 72 + varDataLen);
+
+        log('Negociando búfer USB...');
+        // 1. Solicitar tamaño de búfer (0x01)
+        const bufReq = new Uint8Array([0x00, 0x00, 0x04, 0x00]);
+        await device.transferOut(epOut, makeRawPacket(0x01, bufReq));
+        await readRaw(); // Respuesta 0x02
+
+        // 2. Construir cabecera RTS (Request To Send, cmd 0x0006)
+        const rtsPayload = new Uint8Array(24 + varNameBytes.length);
+        const rtsView = new DataView(rtsPayload.buffer);
+        rtsView.setUint16(0, varNameBytes.length, false);
+        rtsPayload.set(varNameBytes, 2);
+        const off = 2 + varNameBytes.length;
+        rtsView.setUint32(off, varData.length, false);
+        rtsPayload[off + 4] = 0x01; // Flag modo silencioso
+        rtsView.setUint16(off + 5, 0x0002, false); // 2 parámetros extra
+        // Param 1: Tipo de variable (0x0002)
+        rtsView.setUint16(off + 7, 0x0002, false);
+        rtsView.setUint16(off + 9, 0x0001, false);
+        rtsPayload[off + 11] = varType;
+        // Param 2: Destino RAM (0x0011 -> 0x00 = RAM, 0x01 = Archive)
+        rtsView.setUint16(off + 12, 0x0011, false);
+        rtsView.setUint16(off + 14, 0x0001, false);
+        rtsPayload[off + 16] = 0x00;
+
+        log('Enviando cabecera RTS...');
+        await device.transferOut(epOut, makeVirtualPacket(0x0006, rtsPayload.slice(0, off + 17)));
+        await readRaw(); // ACK 0x05
+        await readRaw(); // CTS (Clear To Send 0x0009)
+        await device.transferOut(epOut, makeRawPacket(0x05, new Uint8Array([0x00, 0x00]))); // ACK
+
+        log('Transfiriendo ' + varData.length + ' bytes...');
+        // 3. Enviar contenido de datos (cmd 0x000B)
+        await device.transferOut(epOut, makeVirtualPacket(0x000B, varData));
+        await readRaw(); // ACK 0x05
+
+        // 4. Fin de transmisión EOT (cmd 0x000C)
+        await device.transferOut(epOut, makeVirtualPacket(0x000C, new Uint8Array(0)));
+        await readRaw(); // ACK 0x05
+
+        log('¡LISTO! Archivo enviado a RAM. Revisa el menú PRGM.');
+      } catch (e) {
+        log('Error en transferencia: ' + e.message);
+      }
+    };
+  </script>
+</body>
+</html>
